@@ -18,6 +18,8 @@
 #include <sys/stat.h>
 #include <sys/mount.h>
 #include <mach/mach_time.h>
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
 
 #define ERROR_FILE_NOT_FOUND 2
 #define ERROR_PATH_NOT_FOUND 3
@@ -264,7 +266,10 @@ SHIM(kernel32_InitializeSListHead, 1) { wr64(ARG(0), 0); return 0; }
 // ---------------- threads ----------------
 RtThread *rt_thread_new(uint32_t stack_size);
 void rt_thread_attach(RtThread *t);
-typedef struct { RtThread *t; uint32_t start, param, h; int suspended; pthread_mutex_t mu; pthread_cond_t cv; } ThreadStart;
+typedef struct {
+    RtThread *t; uint32_t start, param, h; int suspended; pthread_mutex_t mu; pthread_cond_t cv;
+    qos_class_t qos; int started; pthread_override_t ovr;   // RT_F_THREAD_QOS: SetThreadPriority's class (0: none yet)
+} ThreadStart;
 static __thread uint32_t cur_thread_handle;   // this guest thread's own handle (CreateThread's result)
 // the thread is done: its handle becomes signaled with the exit code (Windows does this however the thread ends)
 static void thread_finished(uint32_t h, uint32_t code) {
@@ -286,7 +291,9 @@ static void *thread_main(void *p) {
     rt_thread_attach(s->t);
     pthread_mutex_lock(&s->mu);
     while (s->suspended) pthread_cond_wait(&s->cv, &s->mu);
+    s->started = 1; qos_class_t q = s->qos;
     pthread_mutex_unlock(&s->mu);
+    if (q) pthread_set_qos_class_self_np(q, 0);   // set while it was suspended (or before it got here)
     uint32_t r = guest_call(s->t->cpu, s->start, 1, &s->param);
     if (getenv("RT_TRACE_THREADS")) rt_log("[k32] thread 0x%x returned (%u)", s->h, r);
     thread_finished(s->h, r);
@@ -323,7 +330,33 @@ SHIM(kernel32_GetExitCodeThread, 2) {
     wr32(ARG(1), o->done ? o->exit_code : 259);   // STILL_ACTIVE
     return 1;
 }
-SHIM(kernel32_SetThreadPriority, 2) { return 1; }
+// RT_F_THREAD_QOS: a Windows thread priority as the macOS QoS class, which decides which cores a thread may run on.
+// IDLE and the lowers are UTILITY, not BACKGROUND, which also throttles disk reads (the game streams from its loaders).
+// The game's main thread (no handle of its own) keeps USER_INTERACTIVE. Another thread that is already running can only
+// be raised (a QoS override); a lower class reaches it only if it was set before the thread began
+static qos_class_t pri_qos(int32_t p) {
+    return p >= 2 ? QOS_CLASS_USER_INTERACTIVE : p == 1 ? QOS_CLASS_USER_INITIATED : p == 0 ? QOS_CLASS_DEFAULT : QOS_CLASS_UTILITY;
+}
+SHIM(kernel32_SetThreadPriority, 2) {
+    if (!(rt_game.features & RT_F_THREAD_QOS)) return 1;
+    uint32_t h = ARG(0); qos_class_t q = pri_qos((int32_t)ARG(1));
+    if (h == 0xFFFFFFFEu || (h && h == cur_thread_handle)) {
+        if (cur_thread_handle) pthread_set_qos_class_self_np(q, 0);
+        return 1;
+    }
+    Handle *o = hget(h);
+    ThreadStart *s = o && o->type == H_THREAD && h >= 0x100 ? thread_starts[(h - 0x100) / 4] : NULL;
+    if (!s || o->done) return 1;
+    pthread_mutex_lock(&s->mu);
+    s->qos = q;
+    if (s->started) {
+        if (s->ovr) { pthread_override_qos_class_end_np(s->ovr); s->ovr = NULL; }
+        if (q > QOS_CLASS_DEFAULT) s->ovr = pthread_override_qos_class_start_np(s->t->pt, q, 0);
+    }
+    pthread_mutex_unlock(&s->mu);
+    if (rt_verbose) rt_log("[k32] SetThreadPriority 0x%x %d -> qos 0x%x%s", h, (int32_t)ARG(1), q, s->started ? " (running)" : "");
+    return 1;
+}
 SHIM(kernel32_SetThreadIdealProcessor, 2) { return 0; }
 SHIM(kernel32_GetCurrentThreadId, 0) { return rt_thread()->tid; }
 SHIM(kernel32_GetCurrentProcessId, 0) { return 0x10; }
@@ -605,7 +638,7 @@ SHIM(kernel32_GetPrivateProfileStringA, 6) {
     if (!found) snprintf(v, sizeof v, "%s", def ? def : "");
     // as Windows does: a value in matching quotes comes back without them (key="value" -> value)
     size_t vl = strlen(v);
-    if (found && vl >= 2 && (v[0] == '"' || v[0] == '\'') && v[vl - 1] == v[0]) { memmove(v, v + 1, vl - 2); v[vl - 2] = 0; }
+    if ((rt_game.features & RT_F_INI_UNQUOTE) && found && vl >= 2 && (v[0] == '"' || v[0] == '\'') && v[vl - 1] == v[0]) { memmove(v, v + 1, vl - 2); v[vl - 2] = 0; }
     if (!n) return 0;
     size_t len = strlen(v); if (len > n - 1) len = n - 1;
     memcpy(G2H(out), v, len); wr8(out + (uint32_t)len, 0);
@@ -646,7 +679,8 @@ SHIM(kernel32_VirtualAlloc, 4) {
     // MEM_RESERVE at a given address fails when anything is there, the exe's own image included. Fallout: New Vegas's
     // MemoryPool::PlatformReserveHeap tries 0x1000000, 0x2000000, ... until one fails to be taken; accepting
     // 0x1000000 put its pools inside the 16 MiB image's .rdata
-    if (ARG(0) && (ARG(2) & 0x2000) && gvm_taken(ARG(0), ARG(1))) { LAST_ERROR = 487; return 0; }   // ERROR_INVALID_ADDRESS
+    // off: as before, gvm_alloc treats a reserve inside an existing reservation as a commit and returns it
+    if ((rt_game.features & RT_F_STRICT_RESERVE) && ARG(0) && (ARG(2) & 0x2000) && gvm_taken(ARG(0), ARG(1))) { LAST_ERROR = 487; return 0; }   // ERROR_INVALID_ADDRESS
     uint32_t a = gvm_alloc(ARG(0), ARG(1), (ARG(2) & 0x1000) != 0, ARG(3));
     if (!a) LAST_ERROR = 8;   // ERROR_NOT_ENOUGH_MEMORY
     return a;
@@ -701,17 +735,20 @@ static uint32_t cmdline_a;
 extern char rt_cmdline[1024];
 SHIM(kernel32_GetCommandLineA, 0) { if (!cmdline_a) cmdline_a = gstrdup(rt_cmdline); return cmdline_a; }
 static int dll_known(const char *n); static uint32_t dll_load(const char *n);   // below (batch 2)
+const RtModule *rt_module_find(const char *name);   // rt32.c
+// a recompiled DLL is always found; system DLLs get handles only with RT_F_SYSTEM_DLL_HANDLES (off: 0, error 126)
+static int module_handle_known(const char *n) { return rt_module_find(n) || ((rt_game.features & RT_F_SYSTEM_DLL_HANDLES) && dll_known(n)); }
 SHIM(kernel32_GetModuleHandleA, 1) {
     const char *n = STR(0);
     if (!n || !strcasecmp(n, rt_game.exe)) return gimage_base;
-    if (dll_known(n)) return dll_load(n);   // system DLLs are always "loaded"
+    if (module_handle_known(n)) return dll_load(n);   // system DLLs are always "loaded"
     LAST_ERROR = 126; return 0;
 }
 SHIM(kernel32_GetModuleHandleW, 1) {
     char n[260]; if (!ARG(0)) return gimage_base;
     w_to_utf8(WSTR(0), n, sizeof n);
     if (!strcasecmp(n, rt_game.exe)) return gimage_base;
-    if (dll_known(n)) return dll_load(n);
+    if (module_handle_known(n)) return dll_load(n);
     LAST_ERROR = 126; return 0;
 }
 SHIM(kernel32_K32GetModuleFileNameExA, 4) {
@@ -721,13 +758,21 @@ SHIM(kernel32_K32GetModuleFileNameExA, 4) {
     return (uint32_t)len;
 }
 SHIM(kernel32_GetStartupInfoW, 1) { memset(G2H(ARG(0)), 0, 68); wr32(ARG(0), 68); return 0; }
+// processors: 8, or with RT_F_THREAD_QOS the host's (the game sizes its worker pools by it)
+static uint32_t cpu_count(void) {
+    if (!(rt_game.features & RT_F_THREAD_QOS)) return 8;
+    int n = 0; size_t l = sizeof n;
+    if (sysctlbyname("hw.activecpu", &n, &l, NULL, 0) || n < 1) return 8;
+    return n > 32 ? 32 : (uint32_t)n;
+}
+static uint32_t cpu_mask(void) { uint32_t n = cpu_count(); return n >= 32 ? 0xFFFFFFFFu : (1u << n) - 1; }
 SHIM(kernel32_GetSystemInfo, 1) {
     uint32_t s = ARG(0); memset(G2H(s), 0, 36);
     wr16(s, 0);                // PROCESSOR_ARCHITECTURE_INTEL
     wr32(s + 4, 0x1000);       // page size
     wr32(s + 8, 0x10000); wr32(s + 12, 0x7FFEFFFF);
-    wr32(s + 16, 0xFF);        // active processor mask
-    wr32(s + 20, 8);           // processors
+    wr32(s + 16, cpu_mask());  // active processor mask
+    wr32(s + 20, cpu_count()); // processors
     wr32(s + 24, 586);
     wr32(s + 28, 0x10000);     // allocation granularity
     wr16(s + 32, 6); wr16(s + 34, 0x2A07);
@@ -897,12 +942,15 @@ static int dll_known(const char *n) {
     if (rt_module_find(n)) return 1;
     static const char *ok[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "ole32", "oleaut32", "winmm",
         "ws2_32", "wsock32", "dinput8", "xinput1_3", "xinput1_4", "xinput9_1_0", "d3d9", "d3dx9_43", "steam_api",
-        "dsound", "imm32", "iphlpapi", "psapi", "dbghelp", "msvcr110", "msvcp110", "x3daudio1_7", "xapofx1_5", "wininet",
-        "dxgi", "d3d11", "opengl32", "physxloader", 0};   // the last four: delay-loaded, functions that fail politely (misc.c)
+        "dsound", "imm32", "iphlpapi", "psapi", "dbghelp", "msvcr110", "msvcp110", "x3daudio1_7", "xapofx1_5", "wininet", 0};
+    // delay-loaded, functions that fail politely (misc.c): only with RT_F_SYSTEM_DLL_HANDLES (a game probing for
+    // d3d11 or OpenGL would otherwise take a path that cannot work)
+    static const char *opt[] = {"dxgi", "d3d11", "opengl32", "physxloader", 0};
     char b[64]; snprintf(b, sizeof b, "%s", n);
     char *s = strrchr(b, '\\'); if (s) memmove(b, s + 1, strlen(s + 1) + 1);
     size_t l = strlen(b); if (l > 4 && !strcasecmp(b + l - 4, ".dll")) b[l - 4] = 0;
     for (int i = 0; ok[i]; i++) if (!strcasecmp(b, ok[i])) return 1;
+    if (rt_game.features & RT_F_SYSTEM_DLL_HANDLES) for (int i = 0; opt[i]; i++) if (!strcasecmp(b, opt[i])) return 1;
     return 0;
 }
 static uint32_t dll_load(const char *n) {
@@ -1375,7 +1423,7 @@ static int wcmp(const uint16_t *a, const uint16_t *b, int fold) {
 SHIM(kernel32_lstrcmpW, 2) { return (uint32_t)wcmp(WSTR(0), WSTR(1), 0); }
 SHIM(kernel32_lstrcmpiW, 2) { return (uint32_t)wcmp(WSTR(0), WSTR(1), 1); }
 SHIM(kernel32_MulDiv, 3) { int64_t d = (int32_t)ARG(2); if (!d) return 0xFFFFFFFFu; return (uint32_t)(int32_t)(((int64_t)(int32_t)ARG(0) * (int32_t)ARG(1)) / d); }
-SHIM(kernel32_GetProcessAffinityMask, 3) { if (ARG(1)) wr32(ARG(1), 0xFF); if (ARG(2)) wr32(ARG(2), 0xFF); return 1; }
+SHIM(kernel32_GetProcessAffinityMask, 3) { if (ARG(1)) wr32(ARG(1), cpu_mask()); if (ARG(2)) wr32(ARG(2), cpu_mask()); return 1; }
 SHIM(kernel32_SetProcessAffinityMask, 2) { return 1; }
 SHIM(kernel32_CreateIoCompletionPort, 4) { LAST_ERROR = 120; return 0; }   // not implemented
 SHIM(kernel32_GetQueuedCompletionStatus, 5) { LAST_ERROR = 120; return 0; }

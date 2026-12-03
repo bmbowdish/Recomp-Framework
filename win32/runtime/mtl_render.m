@@ -117,8 +117,13 @@ static uint16_t count_consts(const char *msl, int vs) {
     }
     return (uint16_t)(max + 1 > full ? full : max + 1);
 }
+static int feat(uint32_t f) { return (rt_game.features & f) != 0; }   // rt_game.features (rt32.h RT_F_*)
+// the run-time shader cache folder, apart for each precision so a game that changes RT_F_PP_FULL never reads the other
+// kind. Full precision keeps the name it always had (FNV's caches, which were converted that way), 16-bit gets its own.
+static void shader_cache_dir(char *dir, size_t n) { snprintf(dir, n, "%s/shader_cache_v4%s", rt_data_dir, feat(RT_F_PP_FULL) ? "" : "_pp16"); }
 static uint32_t shader_nconst(const Sm3ShaderInfo *s, int stage) {
-    static int full = -1; if (full < 0) full = getenv("RT_METAL_FULL_CONSTS") != NULL;   // measuring
+    // trimmed uploads only with RT_F_METAL_STATE_CACHE; RT_METAL_FULL_CONSTS (measuring) turns them off
+    static int full = -1; if (full < 0) full = getenv("RT_METAL_FULL_CONSTS") != NULL || !feat(RT_F_METAL_STATE_CACHE);
     if (!full && dyn && dyn_ncf && s >= dyn && s < dyn + NDYN) { uint32_t n = dyn_ncf[s - dyn]; return n ? n : 1; }
     return stage ? 224 : 256;
 }
@@ -232,7 +237,8 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
     uint32_t hash = sm3_hash(tokens, ntokens);
     if (!active || mtlr_shader_info(hash)) return hash;
     char dir[1100], path[1200];
-    snprintf(dir, sizeof dir, "%s/shader_cache_v4", rt_data_dir); mkdir(dir, 0755);
+    shader_cache_dir(dir, sizeof dir); mkdir(dir, 0755);
+    sm3msl_pp_full = feat(RT_F_PP_FULL);
     int vs = (tokens[0] >> 16) == 0xFFFE;
     snprintf(path, sizeof path, "%s/%s_%08x", dir, vs ? "vs" : "ps", hash);
     Sm3ShaderInfo info; char *msl = NULL;
@@ -501,7 +507,7 @@ void mtlr_set_window(uint32_t hwnd, int w, int h) {
     // frames the CPU may queue ahead of the GPU: 2 by default (RT_METAL_FRAMES=1..3). With 3 a GPU-bound game ran 2-3
     // frames ahead: occlusion results the game asks for a frame later weren't done (lens flares through walls), and
     // input took a frame longer to show. Claude Opus - 2026-11-28
-    if (!inflight) { const char *e = getenv("RT_METAL_FRAMES"); int n = e ? atoi(e) : 2; if (n < 1 || n > FRAMES) n = n < 1 ? 1 : FRAMES; inflight = dispatch_semaphore_create(n); }
+    if (!inflight) { const char *e = getenv("RT_METAL_FRAMES"); int n = e ? atoi(e) : feat(RT_F_METAL_2_FRAMES) ? 2 : FRAMES; if (n < 1 || n > FRAMES) n = n < 1 ? 1 : FRAMES; inflight = dispatch_semaphore_create(n); }
     if (mtlr_shadow()) {
         if (!layer) layer = (__bridge_transfer CAMetalLayer *)rt_cocoa_create_window(0xFFFF0001u, "Metal (shadow)", w, h);
     } else {
@@ -513,7 +519,7 @@ void mtlr_set_window(uint32_t hwnd, int w, int h) {
     layer.device = dev; layer.pixelFormat = MTLPixelFormatBGRA8Unorm; layer.framebufferOnly = NO;
     // the game's colors are sRGB (D3D9-era content): tagged so, macOS converts them for the display. Untagged, they
     // were taken as the display's own color space: on a wide-gamut (P3, HDR) display, oversaturated
-    { CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); layer.colorspace = cs; CGColorSpaceRelease(cs); }
+    if (feat(RT_F_SRGB_LAYER)) { CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); layer.colorspace = cs; CGColorSpaceRelease(cs); }
     layer.drawableSize = CGSizeMake(w, h);
     MtlTexDesc d = {MTLR_TEX_2D, 1, 1, MTLR_USE_TARGET | MTLR_USE_SAMPLE, 0, MTLPixelFormatBGRA8Unorm, (uint32_t)w, (uint32_t)h, 1};
     if (backbuf) mtlr_tex_destroy(backbuf);
@@ -606,7 +612,8 @@ static id<MTLFXSpatialScaler> fx; static id<MTLTexture> fx_out;
 static uint32_t fx_iw, fx_ih, fx_ow, fx_oh;
 // the size to present at: the window's pixels, fitted to the game's aspect (the game's own size when not upscaling)
 static CGSize fx_target(uint32_t w, uint32_t h) {
-    if (mtlr_fx_on < 0) { const char *e = getenv("RT_METALFX"); mtlr_fx_on = !(e && *e == '0'); }
+    // RT_F_METALFX_PRESENT turns it on by default; RT_METALFX=0/1 overrides either way
+    if (mtlr_fx_on < 0) { const char *e = getenv("RT_METALFX"); mtlr_fx_on = e && *e ? *e != '0' : feat(RT_F_METALFX_PRESENT); }
     if (!mtlr_fx_on || !layer) return CGSizeMake(w, h);
     CGFloat scale = NSScreen.mainScreen.backingScaleFactor; if (scale < 1) scale = 1;
     CGFloat pw = layer.bounds.size.width * scale, ph = layer.bounds.size.height * scale;
@@ -812,6 +819,15 @@ const float *mtlr_motion_cam;   // set by d3d9_metal.cpp for the next mtlr_scene
 static void scr_read(MtlTex t);
 float mtlr_mv_sign = 1;   // debugging: the motion vectors' sign as MetalFX reads them (d3d9_metal.cpp taa.cfg mvsign)
 float mvj_x, mvj_y;   // the content shift the scene was drawn with this frame (pixels), for the motion vectors (d3d9_metal.cpp)
+// Scalers for configurations the scene left, kept for when it comes back. A game can alternate between two (FNV draws
+// some frames to an 8-bit target and the rest to 16-bit float, e.g. under a damage effect), and a new temporal scaler
+// takes ~115 ms to build on macOS 26 (it sets up a neural network): rebuilt at every switch, that was a stall each time.
+typedef struct {
+    int used; uint32_t iw, ih, ow, oh; MTLPixelFormat fmt, dfmt; int temporal;
+    id<MTLFXSpatialScaler> sfx; id<MTLFXTemporalScaler> tfx; id<MTLTexture> motion, react; MtlTex out;
+} SceneFxKept;
+#define SFX_KEEP 3
+static SceneFxKept sfx_kept[SFX_KEEP]; static int sfx_kept_next;
 MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, MtlTex fp_depth, const float reproj[16], float jx, float jy, int reset) {
     static int on = -1; if (on < 0) { const char *e = getenv("RT_SCENE_FX"); on = !(e && *e == '0'); }
     Tex *a = tget(src), *z = tget(depth), *zf = tget(fp_depth);
@@ -821,9 +837,30 @@ MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, Mt
     uint32_t iw = (uint32_t)in.width, ih = (uint32_t)in.height;
     if (iw != sfx_iw || ih != sfx_ih || ow != sfx_ow || oh != sfx_oh || in.pixelFormat != sfx_fmt || temporal != sfx_temporal ||
         (temporal && dt.pixelFormat != sfx_dfmt)) {
-        if (sfx_out) { mtlr_tex_destroy(sfx_out); sfx_out = 0; }
-        sfx = nil; tfx = nil; tfx_motion = nil; reset = 1;
-        sfx_iw = iw; sfx_ih = ih; sfx_ow = ow; sfx_oh = oh; sfx_fmt = in.pixelFormat; sfx_dfmt = dt ? dt.pixelFormat : MTLPixelFormatInvalid; sfx_temporal = temporal;
+        MTLPixelFormat want_dfmt = dt ? dt.pixelFormat : MTLPixelFormatInvalid;
+        int hit = -1;
+        for (int i = 0; i < SFX_KEEP; i++) {
+            SceneFxKept *k = &sfx_kept[i];
+            if (k->used && k->iw == iw && k->ih == ih && k->ow == ow && k->oh == oh && k->fmt == in.pixelFormat &&
+                k->temporal == temporal && (!temporal || k->dfmt == want_dfmt)) { hit = i; break; }
+        }
+        SceneFxKept leaving = {sfx_temporal >= 0 && (sfx || tfx) && sfx_out, sfx_iw, sfx_ih, sfx_ow, sfx_oh, sfx_fmt, sfx_dfmt,
+                               sfx_temporal, sfx, tfx, tfx_motion, tfx_react, sfx_out};
+        int slot = hit;
+        if (slot < 0) {   // a free slot, or the oldest kept one goes
+            for (int i = 0; i < SFX_KEEP && slot < 0; i++) if (!sfx_kept[i].used) slot = i;
+            if (slot < 0) { slot = sfx_kept_next; sfx_kept_next = (sfx_kept_next + 1) % SFX_KEEP; }
+            if (sfx_kept[slot].used && sfx_kept[slot].out) mtlr_tex_destroy(sfx_kept[slot].out);
+        }
+        SceneFxKept back = hit >= 0 ? sfx_kept[hit] : (SceneFxKept){0};
+        sfx_kept[slot] = leaving;
+        if (!leaving.used) { if (sfx_out) mtlr_tex_destroy(sfx_out); sfx_kept[slot] = (SceneFxKept){0}; }
+        sfx_out = 0; sfx = nil; tfx = nil; tfx_motion = nil; tfx_react = nil; reset = 1;
+        sfx_iw = iw; sfx_ih = ih; sfx_ow = ow; sfx_oh = oh; sfx_fmt = in.pixelFormat; sfx_dfmt = want_dfmt; sfx_temporal = temporal;
+        if (hit >= 0) {   // a kept scaler: its history starts again (reset)
+            sfx = back.sfx; tfx = back.tfx; tfx_motion = back.motion; tfx_react = back.react; sfx_out = back.out;
+            goto scaler_ready;
+        }
         MTLTextureUsage out_usage = 0;
         if (temporal) {
             MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
@@ -882,6 +919,7 @@ MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, Mt
         }
         rt_log("[mtl] scene upscaling %ux%u -> %ux%u: %s", iw, ih, ow, oh, tfx ? "MetalFX temporal" : sfx ? "MetalFX spatial" : "not available (bilinear)");
     }
+scaler_ready:
     if ((!sfx && !tfx) || !sfx_out) return 0;
     pend_flush(src); pend_flush(sfx_out); scr_read(src);
     if (tfx) { pend_flush(depth); scr_read(depth); if (zf) { pend_flush(fp_depth); scr_read(fp_depth); } }
@@ -1192,7 +1230,7 @@ static void map_set(Map *m, const void *k, uint32_t n, uint64_t h, void *v) {
 static id<MTLBinaryArchive> ar_write; static dispatch_queue_t ar_q; static int ar_gen, ar_dirty, ar_fresh, ar_added;
 static NSString *ar_path(void) { return [NSString stringWithFormat:@"%s/pipelines_v3.metalarchive", rt_data_dir]; }
 static void ar_init(void) {
-    if (ar_q || getenv("RT_METAL_NO_ARCHIVE")) return;
+    if (ar_q || !feat(RT_F_METAL_PIPELINE_ARCHIVE) || getenv("RT_METAL_NO_ARCHIVE")) return;
     ar_q = dispatch_queue_create("mtl.archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new];
     NSError *e = nil;
@@ -1331,7 +1369,8 @@ void mtlr_prewarm(void) {
 // (macOS caches that). RT_METAL_NO_AUTOCACHE=1 turns it off. Claude Fable - 2026-11-28
 static void cache_new_shaders(void) {
     if (getenv("RT_METAL_NO_AUTOCACHE")) return;
-    NSString *dir = [NSString stringWithFormat:@"%s/shader_cache_v4", rt_data_dir];
+    char cdir[1100]; shader_cache_dir(cdir, sizeof cdir);
+    NSString *dir = @(cdir);
     NSMutableArray<NSString *> *missing = [NSMutableArray new];
     for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil]) {
         if (![f hasSuffix:@".metal"]) continue;
@@ -1596,7 +1635,8 @@ static struct {
     int vis;                                             // visibility counting: 0 off, 1 on for the active query, 2 on for an ended one
 } ec;
 static void ec_reset(void) { memset(&ec, 0, sizeof ec); }
-static int ec_off(void) { static int v = -1; if (v < 0) v = getenv("RT_METAL_NO_STATE_CACHE") != NULL; return v; }
+// the cache only with RT_F_METAL_STATE_CACHE (RT_METAL_NO_STATE_CACHE turns it off): otherwise every draw sets all its state
+static int ec_off(void) { static int v = -1; if (v < 0) v = getenv("RT_METAL_NO_STATE_CACHE") != NULL || !feat(RT_F_METAL_STATE_CACHE); return v; }
 
 // ---- visibility (occlusion) queries: counted into 8-byte slots of one shared buffer every pass attaches ----
 // slots are numbered without wrapping (slot % VIS_N is the place in the buffer): a result read after its place was
@@ -2032,7 +2072,7 @@ static int prepare_draw(void) {
         if (sx1 > sx0 && sy1 > sy0) { x0 = MAX(x0, sx0); y0 = MAX(y0, sy0); x1 = MIN(x1, sx1); y1 = MIN(y1, sy1); }
         pass_ddraw(x0, y0, x1, y1);
     }
-    if (ec_off()) ec_reset();
+    if (ec_off()) { int v = ec.vis; ec_reset(); ec.vis = v; }   // (the open query's counting stays as it is)
     id<MTLRenderPipelineState> p;
     if (ec.key_set && !memcmp(&ec.key, &k, sizeof k)) p = ec.pso;
     else {
@@ -2121,7 +2161,7 @@ static int prepare_draw(void) {
             // (into this command buffer's ring)
             static uint32_t last_o[2], last_n[2]; static __unsafe_unretained id<MTLBuffer> last_ring[2];
             uint32_t n = shader_nconst(s, stage), o;
-            if (last_ring[stage] == rings[ring_frame] && last_n[stage] >= n && st.consts_lo[stage] >= (int)n) o = last_o[stage];
+            if (!ec_off() && last_ring[stage] == rings[ring_frame] && last_n[stage] >= n && st.consts_lo[stage] >= (int)n) o = last_o[stage];
             else {
                 o = ring_put(st.consts[stage], n * 16);
                 last_o[stage] = o; last_n[stage] = n; last_ring[stage] = rings[ring_frame]; st.consts_lo[stage] = INT32_MAX;
