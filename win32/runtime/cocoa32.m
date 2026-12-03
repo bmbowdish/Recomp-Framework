@@ -216,7 +216,9 @@ static void hud_apply(CAMetalLayer *l) {
 - (void)mouseMoved:(NSEvent *)e {
     // deltas in the game's pixels (AppKit's are in points: x2 on a Retina screen)
     CGFloat k = feat(RT_F_MOUSE_PIXEL_DELTAS) && self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 1;
-    int dx = k != 1 ? (int)lround(e.deltaX * k) : (int)e.deltaX, dy = k != 1 ? (int)lround(e.deltaY * k) : (int)e.deltaY;
+    // RT_F_MOUSE_PIXEL_DELTAS rounds at any scale (on a 1x screen too: truncating drops slow, fractional moves)
+    int px = feat(RT_F_MOUSE_PIXEL_DELTAS);
+    int dx = px ? (int)lround(e.deltaX * k) : (int)e.deltaX, dy = px ? (int)lround(e.deltaY * k) : (int)e.deltaY;
     __atomic_add_fetch(&rt_mouse_dx, dx, __ATOMIC_RELAXED); __atomic_add_fetch(&rt_mouse_dy, dy, __ATOMIC_RELAXED);
     rt_dinput_mouse_move(dx, dy);
     [self mouse:e msg:0x0200];

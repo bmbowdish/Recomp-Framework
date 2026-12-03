@@ -118,8 +118,9 @@ static uint16_t count_consts(const char *msl, int vs) {
     return (uint16_t)(max + 1 > full ? full : max + 1);
 }
 static int feat(uint32_t f) { return (rt_game.features & f) != 0; }   // rt_game.features (rt32.h RT_F_*)
-// the run-time shader cache folder: shaders converted with partial precision at full precision (RT_F_PP_FULL) apart
-static void shader_cache_dir(char *dir, size_t n) { snprintf(dir, n, "%s/shader_cache_v4%s", rt_data_dir, feat(RT_F_PP_FULL) ? "_fp32" : ""); }
+// the run-time shader cache folder, apart for each precision so a game that changes RT_F_PP_FULL never reads the other
+// kind. Full precision keeps the name it always had (FNV's caches, which were converted that way), 16-bit gets its own.
+static void shader_cache_dir(char *dir, size_t n) { snprintf(dir, n, "%s/shader_cache_v4%s", rt_data_dir, feat(RT_F_PP_FULL) ? "" : "_pp16"); }
 static uint32_t shader_nconst(const Sm3ShaderInfo *s, int stage) {
     // trimmed uploads only with RT_F_METAL_STATE_CACHE; RT_METAL_FULL_CONSTS (measuring) turns them off
     static int full = -1; if (full < 0) full = getenv("RT_METAL_FULL_CONSTS") != NULL || !feat(RT_F_METAL_STATE_CACHE);
