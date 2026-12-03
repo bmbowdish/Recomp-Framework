@@ -802,6 +802,9 @@ void rt_cocoa_run(void (*fn)(void)) {
         game_main = fn;
         pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
         pthread_attr_setstacksize(&a, 256u << 20);   // translated frames are large; the guest recurses deeply at load
+        // RT_F_THREAD_QOS: a plain pthread is QOS_CLASS_DEFAULT whatever made it, below the Metal pipeline compiles
+        // (USER_INTERACTIVE) and free to be moved off the top cores. The game's main thread sets the frame rate
+        if (rt_game.features & RT_F_THREAD_QOS) pthread_attr_set_qos_class_np(&a, QOS_CLASS_USER_INTERACTIVE, 0);
         pthread_create(&t, &a, game_thread, NULL);
         [NSApp run];
     }
