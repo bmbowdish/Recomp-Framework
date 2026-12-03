@@ -72,6 +72,9 @@ static void hud_apply(CAMetalLayer *l);
 __attribute__((constructor)) static void hud_env(int argc, char **argv) {
     (void)argc;
     if (getenv("MTL_HUD_ENABLED") || getenv("RT_NO_METAL_HUD")) return;
+    // macOS 27: a HUD started this way stays on screen whatever developerHUDProperties says (Cmd+Shift+H cannot hide
+    // it), so there it is started only when asked for (RT_METAL_HUD=1)
+    if (@available(macOS 27.0, *)) { if (!getenv("RT_METAL_HUD")) return; }
     char path[4096]; uint32_t n = sizeof path;
     if (_NSGetExecutablePath(path, &n) != 0) return;
     setenv("MTL_HUD_ENABLED", "1", 1);
