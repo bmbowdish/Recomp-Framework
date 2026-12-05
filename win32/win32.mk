@@ -50,8 +50,13 @@ TRANSLATE_OPTS = $(MOD_TRANSLATE_OPTS) $(if $(HOOKS),--probes $(HOOKS)) $(if $(N
 #   MODULES    = Name.dll@0xBASE ...   in load order, dependencies first; each BASE far enough from the others for
 #                                      the DLL's image (the translator applies its relocations for that base)
 #   MODULE_DIR = folder holding the DLLs at build time (at run time they are read from rt_game_dir)
+#   MODULE_FUNCS_DIR = folder of extra function starts per DLL: <name>.funcs.txt (the DLL's name lowercased, without
+#                      .dll: binkw32.funcs.txt), lines "ADDR SIZE" at the module's --base, passed to its translation
+#                      as --funcs. For jump targets discovery misses (an indirect call/jump to unknown address, rt32.c).
+#                      Empty (the default): none, the DLLs are translated as before.
 MODULES    ?=
 MODULE_DIR ?= .
+MODULE_FUNCS_DIR ?=
 MOD_GEN    = modgen
 comma := ,
 empty :=
@@ -65,7 +70,8 @@ gen:
 ifneq ($(MODULES),)
 	@mkdir -p $(MOD_GEN)
 	@set -e; for m in $(MODULES); do n=$${m%@*}; b=$${m#*@}; c=$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g'); \
-	    $(TRANSLATE) "$(MODULE_DIR)/$$n" $(MOD_GEN)/$$c --module "$$n" --base $$b $(MOD_TRANSLATE_OPTS) $(VIA_IAT); done
+	    f="$(MODULE_FUNCS_DIR)/$$c.funcs.txt"; if [ -n "$(MODULE_FUNCS_DIR)" ] && [ -f "$$f" ]; then ff="--funcs $$f"; else ff=; fi; \
+	    $(TRANSLATE) "$(MODULE_DIR)/$$n" $(MOD_GEN)/$$c --module "$$n" --base $$b $(MOD_TRANSLATE_OPTS) $$ff $(VIA_IAT); done
 	@{ echo '#include "tables32.h"'; for n in $(MOD_NAMES); do echo "extern const RtModule rt_mod_$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g');"; done; \
 	   printf 'const RtModule *const rt_modules[] = {'; for n in $(MOD_NAMES); do printf '&rt_mod_%s, ' "$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g')"; done; echo '0};'; } > $(MOD_GEN)/modules.c.new
 	@cmp -s $(MOD_GEN)/modules.c.new $(MOD_GEN)/modules.c && rm -f $(MOD_GEN)/modules.c.new || mv $(MOD_GEN)/modules.c.new $(MOD_GEN)/modules.c
