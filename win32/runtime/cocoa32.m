@@ -417,6 +417,7 @@ static CGDisplayModeRef panel_pick(CGDirectDisplayID d) {
         CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         if ((int)CGDisplayModeGetPixelWidth(m) != nw || (int)CGDisplayModeGetPixelHeight(m) != nh) continue;
         double mhz = CGDisplayModeGetRefreshRate(m);
+        if (hz > 0 && mhz > 0 && mhz < hz - 0.5) continue;   // never a slower refresh (a TV with 4K only at 30 Hz)
         double s = (CGDisplayModeIsUsableForDesktopGUI(m) ? 1000 : 0) +
                    (fabs(CGDisplayModeGetWidth(m) * scale - nw) < 1 ? 100 : 0) + (fabs(mhz - hz) < 0.5 ? 10 : 0) + mhz / 1000;
         if (s > best_score) { best_score = s; best = m; }
@@ -446,28 +447,19 @@ static void panel_mode_enter(NSScreen *s) {
     if (e == kCGErrorSuccess) panel_switched = d;
     else rt_log("[cocoa] display %u: the mode switch failed (%d)", d, e);
 }
-// The game's fullscreen size (d3d9: the back buffer), and the screen fullscreen goes to: the one it is on when its panel
-// has room for the game's frame, else the screen whose panel has exactly those pixels, else the smallest panel with room.
-// A 3840x2160 game started on a 2560x1440 display goes fullscreen on the 3840x2160 one, as Windows can't run a mode
-// larger than its display. Without RT_F_PANEL_MODE, or no screen fits, the window's own screen.
-static int fs_w, fs_h;
-void rt_cocoa_fullscreen_size(int w, int h) { fs_w = w; fs_h = h; }
-static NSScreen *fullscreen_screen(NSWindow *win) {
-    NSScreen *cur = win.screen ?: NSScreen.mainScreen;
-    if (!panel_mode_on() || fs_w <= 0 || fs_h <= 0 || NSScreen.screens.count < 2) return cur;
-    int pw, ph;
-    if (cur && panel_pixels(screen_display(cur), &pw, &ph) && pw >= fs_w && ph >= fs_h) return cur;
-    NSScreen *best = nil; long best_area = 0;
-    for (NSScreen *s in NSScreen.screens) {
-        if (!panel_pixels(screen_display(s), &pw, &ph) || pw < fs_w || ph < fs_h) continue;
-        if (pw == fs_w && ph == fs_h) { best = s; break; }
-        if (!best || (long)pw * ph < best_area) { best = s; best_area = (long)pw * ph; }
-    }
-    if (!best || best == cur) return cur;
-    rt_log("[cocoa] fullscreen at %dx%d: on display %u, whose panel has room for it (not %u)", fs_w, fs_h,
-           screen_display(best), cur ? screen_display(cur) : 0);
-    return best;
+// RT_DISPLAY=<name> (NSScreen.localizedName, as macOS's Displays settings show it): the display the game's window opens
+// on and goes fullscreen on. Unset, or no display of that name connected: the one the player is using. (A settings
+// window can offer the connected displays by name.)
+static NSScreen *chosen_screen(void) {
+    const char *e = getenv("RT_DISPLAY");
+    if (!e || !*e) return nil;
+    NSString *n = @(e);
+    for (NSScreen *s in NSScreen.screens) if ([s.localizedName isEqualToString:n]) return s;
+    static int warned;
+    if (!warned++) rt_log("[cocoa] RT_DISPLAY: no display named \"%s\" is connected", e);
+    return nil;
 }
+static NSScreen *fullscreen_screen(NSWindow *win) { return chosen_screen() ?: win.screen ?: NSScreen.mainScreen; }
 // the window, centred on screen s, no larger than its visible area (before macOS fullscreen takes it there)
 static void move_to_screen(NSWindow *win, NSScreen *s) {
     if (!s || win.screen == s) return;
@@ -561,7 +553,9 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h) {
         win.delegate = d;
         objc_setAssociatedObject(win, "rtdelegate", d, OBJC_ASSOCIATION_RETAIN);
         win.acceptsMouseMovedEvents = YES;
-        if (feat(RT_F_CENTER_WINDOW)) center_window(win, nil); else [win center];
+        NSScreen *cs = chosen_screen();   // RT_DISPLAY
+        if (cs) center_window(win, cs);
+        else if (feat(RT_F_CENTER_WINDOW)) center_window(win, nil); else [win center];
         if (rt_background()) {   // RT_BACKGROUND=1: shown, but neither focused nor brought forward (scripted runs)
             [win orderFrontRegardless];
             [win makeFirstResponder:v];
@@ -727,11 +721,15 @@ void rt_cocoa_screen_size(int *w, int *h) {
     else dispatch_sync(dispatch_get_main_queue(), ^{ s = NSScreen.mainScreen.frame.size; });
     *w = (int)s.width; *h = (int)s.height;
 }
-// the largest screen in pixels (Retina backing size): the desktop mode D3D-era games cap their mode lists at
-void rt_cocoa_screen_pixels(int *w, int *h) {
+// a screen's size in pixels (Retina backing size; with RT_F_PANEL_MODE the panel's own): the desktop mode D3D-era games
+// cap their mode lists at. The display named name (NSScreen.localizedName); NULL or not connected: the largest
+void rt_cocoa_screen_pixels_of(const char *name, int *w, int *h) {
     __block int bw = 0, bh = 0;
     void (^get)(void) = ^{
-        for (NSScreen *sc in NSScreen.screens) {
+        NSString *n = name && *name ? @(name) : nil;
+        NSArray<NSScreen *> *list = NSScreen.screens;
+        for (NSScreen *sc in NSScreen.screens) if (n && [sc.localizedName isEqualToString:n]) list = @[ sc ];
+        for (NSScreen *sc in list) {
             int x = (int)(sc.frame.size.width * sc.backingScaleFactor), y = (int)(sc.frame.size.height * sc.backingScaleFactor);
             // RT_F_PANEL_MODE: fullscreen runs at the panel's own pixels, whatever the desktop's scaled mode
             if (panel_mode_on()) { int px, py; if (panel_pixels(screen_display(sc), &px, &py)) x = px, y = py; }
@@ -742,6 +740,8 @@ void rt_cocoa_screen_pixels(int *w, int *h) {
     if (!bw) rt_cocoa_screen_size(&bw, &bh);
     *w = bw; *h = bh;
 }
+// the one RT_DISPLAY names, else the largest
+void rt_cocoa_screen_pixels(int *w, int *h) { rt_cocoa_screen_pixels_of(getenv("RT_DISPLAY"), w, h); }
 
 // ---- automation, for scripted runs (benchmarks): RT_AUTOKEYS="<seconds>:<key>[,...]" presses keys at those times
 // after launch, with the game window brought to the front. Keys: ret esc space up down left right, or a macOS key

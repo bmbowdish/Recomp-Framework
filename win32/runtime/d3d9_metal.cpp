@@ -30,7 +30,6 @@ extern "C" {
 #include "rt32.h"
 #include "mtl_render.h"
 int rt_cocoa_set_fullscreen(uint32_t hwnd, int on);
-void rt_cocoa_fullscreen_size(int w, int h);
 void rt_window_size(uint32_t hwnd, int *w, int *h);
 void rt_cocoa_screen_size(int *w, int *h);
 void rt_cocoa_screen_pixels(int *w, int *h);
@@ -1834,7 +1833,6 @@ HRESULT Device::setup_output(D3DPRESENT_PARAMETERS *p) {
             rt_log("[d3dm] the scene renders at %ux%u inside the %ux%u back buffer", w, h, p->BackBufferWidth, p->BackBufferHeight);
         }
     }
-    rt_cocoa_fullscreen_size((int)p->BackBufferWidth, (int)p->BackBufferHeight);   // the screen it fits (RT_F_PANEL_MODE)
     rt_cocoa_set_fullscreen(hwnd, !p->Windowed);
     // exclusive fullscreen: Windows sizes the device window to the display mode. Without that BLR's window stayed
     // 960x540 (its client rect, cursor clip and mouse coordinates) while it ran at 1920x1080. Claude Opus - 2026-11-28
