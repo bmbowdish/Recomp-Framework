@@ -31,6 +31,9 @@ typedef struct {
     int metalfx;   // MetalFX spatial upscaling when the game blits a smaller frame to the window
     // CFRelease really releases (guest handle reference counts); 0: handles live for the process, as before
     int cf_release;
+    // controller rumble through CoreHaptics (pad.m); RT_HAPTICS=off still turns it off. 0: XInputSetState is
+    // accepted and ignored, as before
+    int pad_rumble;
 } Rt32Game;
 
 extern const Rt32Game rt32_game;

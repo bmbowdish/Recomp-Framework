@@ -99,7 +99,7 @@ $(BUILD)/libgame32.a: $(GEN_OBJ)
 FRAMEWORKS = -framework CoreFoundation -framework ApplicationServices -framework Cocoa -framework Carbon -framework OpenGL \
              -framework AudioToolbox -framework CoreAudio \
              -framework Metal -framework MetalFX -framework IOSurface -framework QuartzCore \
-             -framework GameController
+             -framework GameController -framework CoreHaptics
 $(BUILD)/$(APP_NAME): $(BUILD)/libgame32.a $(RT_OBJ) $(GAME_OBJ)
 	$(CC) $(CFLAGS) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame32.a -lz -lc++ $(FFMPEG_LIBS) $(FRAMEWORKS) $(HOST_LIBS) -o $@
 app: $(BUILD)/$(APP_NAME)
