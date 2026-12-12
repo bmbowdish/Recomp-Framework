@@ -9,13 +9,17 @@
 // macOS delivers their input on the main thread while the app is in front; each change is copied into a small
 // snapshot under a lock, and the game's thread reads the snapshot. Nothing here blocks or polls hardware.
 //
-// Not done yet: rumble (host_pad_rumble accepts the request and ignores it).
+// Rumble goes through CoreHaptics when the game sets rt32_game.pad_rumble; otherwise host_pad_rumble only reports
+// whether a controller is there.
 // For unattended test runs, host_pad_script() presses buttons in slot 0 (RT32_INPUT "frame:pad:0x1000").
 #import <Foundation/Foundation.h>
 #import <GameController/GameController.h>
+#import <CoreHaptics/CoreHaptics.h>
 #include <os/lock.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
+#include <string.h>
 #include "game32.h"
 
 #define PAD_SLOTS 4
@@ -136,9 +140,11 @@ static void pad_attach(GCController *controller) {
     fprintf(stderr, "[pad] controller connected in slot %d: %s (%s)\n", slot, controller.vendorName.UTF8String ?: "?",
             controller.productCategory.UTF8String ?: "?");
 }
+static void rumble_release(int slot);
 static void pad_detach(GCController *controller) {
     for (int i = 0; i < PAD_SLOTS; i++)
         if (pad_controller[i] == controller) {
+            rumble_release(i);
             pad_controller[i] = nil;
             os_unfair_lock_lock(&pad_lock);
             pad_present[i] = 0;
@@ -215,10 +221,238 @@ int host_pad_read(int index, Rt32Pad *out) {
     os_unfair_lock_unlock(&pad_lock);
     return here;
 }
-// The motors aren't driven (GCController.haptics isn't used): this only reports whether a controller is in the slot.
+// ---- rumble ----
+// The game asks for two motor strengths per slot (XInput: left = low-frequency, right = high-frequency), from its own
+// thread. The request is stored under pad_lock and applied on the main thread, where the controllers live.
+// A controller whose haptics have a left and a right handle (Xbox, DualSense) gets one CoreHaptics engine per handle,
+// so each motor follows its own strength; any other gets one engine at the stronger of the two.
+//
+// How a strength is played: each motor gets a new engine with one long continuous event at that intensity, sent as
+// AHAP data (playPatternFromData). To change or stop it, all of the slot's engines are released, and new ones are
+// made for the next strength. The usual way, an advanced player whose intensity changes while it plays, doesn't work:
+//  - On macOS 27.3, gamecontrollerd refuses any pattern built from CHHapticEvent objects (its XPC interface doesn't
+//    allow the class, so it drops the connection: "Couldn't communicate with a helper application"). AHAP data
+//    goes through another path that works.
+//  - A pattern played from data can't be stopped by the app, not even by stopping its engine: it runs to its end.
+//    gamecontrollerd stops a controller's haptics when the last engine connected to it goes away, so releasing every
+//    engine of the slot is what stops it. The engines are made and released inside an autorelease pool: one that
+//    lingers in an outer pool keeps its connection open, and its pattern keeps playing.
+// Each change drops the motors for a moment, so a strength that changes every frame is applied at most every
+// RUMBLE_MIN_INTERVAL, and changes smaller than RUMBLE_MIN_STEP are ignored. Starting and stopping are always applied
+// at once. Nothing is connected while the game asks for 0, which keeps gamecontrollerd idle (see RT_HAPTICS in
+// docs/diagnostics.md). RT_HAPTICS=off never touches CoreHaptics: input keeps working, rumble does not.
+
+#define RUMBLE_MIN_INTERVAL 0.1   // seconds between two changes of strength while the motors run
+#define RUMBLE_MIN_STEP 0.05f   // smaller changes of strength are not worth the restart
+// XInput strengths feel a little weak as CoreHaptics intensities, so they are lifted along a curve: 0.25 plays as
+// 0.33, 0.5 as 0.57, and 0 and 1 stay as they are.
+#define RUMBLE_CURVE 0.8f
+
+enum { MOTOR_LEFT, MOTOR_RIGHT, MOTOR_COUNT };
+
+typedef struct {
+    int motors;   // 0 = not looked at yet, -1 = the controller can't rumble, 1 = one motor, 2 = left and right handle
+    CHHapticEngine *engines[MOTOR_COUNT];   // the engines playing now (nil = that motor is off)
+    float playing[MOTOR_COUNT];   // the strength each motor plays now, 0-1
+    CFAbsoluteTime changed_at;   // when the strengths last changed
+} PadRumble;
+
+static PadRumble pad_rumble[PAD_SLOTS];   // main thread only
+static float pad_rumble_wanted[PAD_SLOTS][MOTOR_COUNT];   // guarded by pad_lock
+static int pad_rumble_queued[PAD_SLOTS];   // guarded by pad_lock: an update for the slot is on its way
+
+static int rumble_switched_off(void) {
+    const char *mode = getenv("RT_HAPTICS");
+    return mode && !strcmp(mode, "off");
+}
+
+// Main thread: how the slot's controller can rumble. Both handles (Xbox, DualSense): one motor each; otherwise one
+// engine for the whole controller.
+static void rumble_look_at(int slot, GCController *controller) {
+    PadRumble *rumble = &pad_rumble[slot];
+    GCDeviceHaptics *haptics = controller.haptics;
+    if (!haptics) {
+        rumble->motors = -1;
+        fprintf(stderr, "[pad] slot %d: this controller has no rumble\n", slot);
+        return;
+    }
+    NSSet<GCHapticsLocality> *localities = haptics.supportedLocalities;
+    int both_handles = [localities containsObject:GCHapticsLocalityLeftHandle] &&
+                       [localities containsObject:GCHapticsLocalityRightHandle];
+    rumble->motors = both_handles ? 2 : 1;
+    fprintf(stderr, "[pad] slot %d: rumble through %s\n", slot,
+            both_handles ? "two motors (left and right handle)" : "one motor");
+}
+
+// Main thread: release every engine of the slot, which stops all of its controller's haptics.
+static void rumble_stop(int slot) {
+    PadRumble *rumble = &pad_rumble[slot];
+    @autoreleasepool {
+        for (int m = 0; m < MOTOR_COUNT; m++) {
+            [rumble->engines[m] stopWithCompletionHandler:nil];
+            rumble->engines[m] = nil;
+            rumble->playing[m] = 0;
+        }
+    }
+}
+
+// One continuous event at `level`, an hour long: it lasts until the slot's engines are released.
+static NSData *rumble_pattern(float level) {
+    NSString *ahap = [NSString
+        stringWithFormat:@"{\"Version\":1.0,\"Pattern\":[{\"Event\":{\"Time\":0.0,\"EventType\":\"HapticContinuous\","
+                         @"\"EventDuration\":3600.0,\"EventParameters\":[{\"ParameterID\":\"HapticIntensity\","
+                         @"\"ParameterValue\":%.3f}]}}]}",
+                         level];
+    return [ahap dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+// Main thread: a new engine for one part of the controller, playing `level`. nil if it couldn't.
+static CHHapticEngine *motor_play(GCController *controller, GCHapticsLocality locality, float level) {
+    CHHapticEngine *engine = [controller.haptics createEngineWithLocality:locality];
+    if (!engine)
+        return nil;
+    engine.playsHapticsOnly = YES;
+    engine.autoShutdownEnabled = NO;
+    NSError *error = nil;
+    if (![engine startAndReturnError:&error] || ![engine playPatternFromData:rumble_pattern(level) error:&error]) {
+        static int reported;
+        if (!reported++)
+            fprintf(stderr, "[pad] rumble did not start: %s\n", error.localizedDescription.UTF8String ?: "?");
+        [engine stopWithCompletionHandler:nil];
+        return nil;
+    }
+    return engine;
+}
+
+// Main thread: play the given strengths on the slot's controller, from nothing playing.
+static void rumble_play(int slot, GCController *controller, const float targets[MOTOR_COUNT]) {
+    PadRumble *rumble = &pad_rumble[slot];
+    @autoreleasepool {
+        if (rumble->motors == 2) {
+            GCHapticsLocality handles[MOTOR_COUNT] = { GCHapticsLocalityLeftHandle, GCHapticsLocalityRightHandle };
+            for (int m = 0; m < MOTOR_COUNT; m++) {
+                if (targets[m] > 0)
+                    rumble->engines[m] = motor_play(controller, handles[m], targets[m]);
+            }
+        } else if (targets[MOTOR_LEFT] > 0) {
+            rumble->engines[MOTOR_LEFT] = motor_play(controller, GCHapticsLocalityDefault, targets[MOTOR_LEFT]);
+        }
+        for (int m = 0; m < MOTOR_COUNT; m++)
+            rumble->playing[m] = rumble->engines[m] ? targets[m] : 0;
+    }
+}
+
+// Main thread: take the game's latest request for the slot, so that the next change sends a new update.
+static void rumble_take_request(int slot, float *left, float *right) {
+    os_unfair_lock_lock(&pad_lock);
+    *left = pad_rumble_wanted[slot][MOTOR_LEFT];
+    *right = pad_rumble_wanted[slot][MOTOR_RIGHT];
+    pad_rumble_queued[slot] = 0;
+    os_unfair_lock_unlock(&pad_lock);
+}
+
+// Main thread: the strengths the slot's motors should play for a request. One motor plays the stronger of the two.
+static void rumble_targets(int slot, float left, float right, float out[MOTOR_COUNT]) {
+    if (pad_rumble[slot].motors == 2) {
+        out[MOTOR_LEFT] = left;
+        out[MOTOR_RIGHT] = right;
+    } else {
+        out[MOTOR_LEFT] = left > right ? left : right;
+        out[MOTOR_RIGHT] = 0;
+    }
+    for (int m = 0; m < MOTOR_COUNT; m++) {
+        if (out[m] > 0)
+            out[m] = powf(out[m], RUMBLE_CURVE);
+    }
+}
+
+// Main thread: how long to wait before `targets` may replace what the slot plays; 0 = now, -1 = not worth a change.
+static double rumble_wait(int slot, const float targets[MOTOR_COUNT]) {
+    const PadRumble *rumble = &pad_rumble[slot];
+    float biggest_step = 0;
+    for (int m = 0; m < MOTOR_COUNT; m++) {
+        int was_running = rumble->playing[m] > 0;
+        int will_run = targets[m] > 0;
+        if (was_running != will_run)
+            return 0;   // a motor starts or stops: always at once
+        float step = fabsf(targets[m] - rumble->playing[m]);
+        if (step > biggest_step)
+            biggest_step = step;
+    }
+    if (biggest_step < RUMBLE_MIN_STEP)
+        return -1;
+    double since = CFAbsoluteTimeGetCurrent() - rumble->changed_at;
+    return since >= RUMBLE_MIN_INTERVAL ? 0 : RUMBLE_MIN_INTERVAL - since;
+}
+
+static void rumble_apply(int slot);
+// Main thread: look at the slot again after `seconds`, for a change that came too soon after the last one.
+static void rumble_apply_later(int slot, double seconds) {
+    os_unfair_lock_lock(&pad_lock);
+    int already = pad_rumble_queued[slot];
+    pad_rumble_queued[slot] = 1;
+    os_unfair_lock_unlock(&pad_lock);
+    if (already)
+        return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        rumble_apply(slot);
+    });
+}
+
+// Main thread: bring the slot's motors to the game's latest request.
+static void rumble_apply(int slot) {
+    float left;
+    float right;
+    rumble_take_request(slot, &left, &right);
+    GCController *controller = pad_controller[slot];
+    if (!controller)
+        return;
+    if (pad_rumble[slot].motors == 0)
+        rumble_look_at(slot, controller);
+    if (pad_rumble[slot].motors < 0)
+        return;
+    float targets[MOTOR_COUNT];
+    rumble_targets(slot, left, right, targets);
+    double wait = rumble_wait(slot, targets);
+    if (wait > 0) {
+        rumble_apply_later(slot, wait);
+        return;
+    }
+    if (wait < 0)
+        return;
+    @try {
+        rumble_stop(slot);
+        rumble_play(slot, controller, targets);
+    } @catch (NSException *exception) {
+        fprintf(stderr, "[pad] slot %d: rumble failed: %s\n", slot, exception.reason.UTF8String ?: "?");
+    }
+    pad_rumble[slot].changed_at = CFAbsoluteTimeGetCurrent();
+}
+
+// Main thread: the controller in the slot is going away.
+static void rumble_release(int slot) {
+    rumble_stop(slot);
+    pad_rumble[slot].motors = 0;
+}
+
+// Any thread: the game's XInputSetState. Returns 1 if a controller is in the slot, as XInput does.
 int host_pad_rumble(int index, float low, float high) {
     pad_start();
-    (void)low;
-    (void)high;
-    return host_pad_read(index, NULL);
+    int here = host_pad_read(index, NULL);
+    if (!here || !rt32_game.pad_rumble || rumble_switched_off())
+        return here;
+    os_unfair_lock_lock(&pad_lock);
+    int changed = pad_rumble_wanted[index][MOTOR_LEFT] != low || pad_rumble_wanted[index][MOTOR_RIGHT] != high;
+    pad_rumble_wanted[index][MOTOR_LEFT] = low;
+    pad_rumble_wanted[index][MOTOR_RIGHT] = high;
+    int send = changed && !pad_rumble_queued[index];
+    if (send)
+        pad_rumble_queued[index] = 1;
+    os_unfair_lock_unlock(&pad_lock);
+    if (send) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            rumble_apply(index);
+        });
+    }
+    return here;
 }
